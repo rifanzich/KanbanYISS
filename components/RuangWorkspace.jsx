@@ -4115,12 +4115,17 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
     setDraft((d) => ({ ...d, text: "", cardType: "", qty: 1, involvedMembers: [], amount: "", unit: "hari", rab: "" }));
   };
 
-  // Ekspor RAB (Rencana Anggaran Biaya): kumpulkan semua kartu kalender dalam
-  // rentang tanggal yang dipilih. Dipakai bersama oleh tombol Download
-  // (unduh spreadsheet) dan tombol Preview (lihat dulu sebelum diunduh).
+  // Ekspor Annual Plan Terpadu: kumpulkan semua kartu kalender dalam rentang
+  // tanggal yang dipilih dan susun sebagai workbook 6-sheet (format mengikuti
+  // contoh Annual Plan Terpadu sekolah: ANNUAL PLAN TERPADU, RENCANA ANGGARAN
+  // DETAIL, REKAP BULANAN, URAIAN KALDIK, HARI EFEKTIF, CATATAN). Dipakai
+  // bersama oleh tombol Download (unduh spreadsheet) dan tombol Preview
+  // (lihat dulu sebelum diunduh, lewat annualSummaryList/monthSummaryList).
   const formatRupiahSpaced = (n) => `Rp ${Number(n || 0).toLocaleString("id-ID")}`;
 
-  const computeRabRangeRows = (start, end) => {
+  // Kumpulkan & urutkan semua kartu kalender dalam rentang [start, end],
+  // lengkap dengan field yang relevan untuk laporan Annual Plan Terpadu.
+  const computeAnnualPlanRows = (start, end) => {
     const rows = [];
     Object.keys(wsData.calendarNotes || {})
       .filter((dateStr) => dateStr >= start && dateStr <= end)
@@ -4132,10 +4137,23 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
           if (!board) return;
           const loc = findCardLocation(board, note.monthKey, note.cardId);
           if (!loc) return;
+          const card = loc.card;
+          const qty = Number(card.qty) || 0;
+          const rab = Number(card.rab) || 0;
           rows.push({
+            dateStr,
+            y,
+            m,
+            d,
+            monthLabel: MONTH_NAMES_ID[m - 1],
             tanggal: `${d} ${MONTH_NAMES_ID[m - 1]} ${y}`,
-            uraian: loc.card.text,
-            rab: loc.card.rab || 0,
+            boardName: board.name,
+            uraian: card.text,
+            cardType: card.cardType || "",
+            qty,
+            rab,
+            hargaSatuan: qty > 0 && rab > 0 ? Math.round(rab / qty) : 0,
+            involvedMembers: card.involvedMembers || [],
           });
         });
       });
@@ -4158,28 +4176,160 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
 
   const previewRange = rangePreviewActive ? normalizedRange() : null;
 
+  const sheetWithTitle = (ncols, title, subtitle, headerRow, dataRows) => {
+    const aoa = [[title], [subtitle], [], headerRow, ...dataRows];
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    ws["!merges"] = [
+      { s: { r: 0, c: 0 }, e: { r: 0, c: ncols - 1 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: ncols - 1 } },
+    ];
+    return ws;
+  };
+
   const exportRabRange = () => {
     const range = normalizedRange();
     if (!range) return;
     const { start, end } = range;
-    const rows = computeRabRangeRows(start, end);
+    const rows = computeAnnualPlanRows(start, end);
+    const periodeLabel = `Periode ${rows.length ? rows[0].tanggal : start} s.d. ${rows.length ? rows[rows.length - 1].tanggal : end}`;
     const wb = XLSX.utils.book_new();
 
-    const aoa = [["No.", "Tanggal", "Uraian Kegiatan", "Estimasi Biaya"]];
-    if (rows.length) {
-      rows.forEach((r, idx) => {
-        aoa.push([idx + 1, r.tanggal, r.uraian, formatRupiahSpaced(r.rab)]);
-      });
-      const total = rows.reduce((sum, r) => sum + (Number(r.rab) || 0), 0);
-      aoa.push(["", "", "Total", formatRupiahSpaced(total)]);
-    } else {
-      aoa.push(["", "", "(tidak ada kegiatan pada rentang ini)", ""]);
-    }
+    // Sheet 2 dulu (RENCANA ANGGARAN DETAIL) agar nomor barisnya bisa
+    // dirujuk balik oleh kolom "Kode Anggaran" di sheet 1.
+    const detailHeaderRow = ["No RAB", "Program/Kegiatan", "Waktu", "Volume", "Satuan", "Harga Satuan", "Jumlah", "Yayasan", "Pemerintah", "Lain-lain", "Catatan"];
+    const DETAIL_HEADER_ROWS = 4; // judul, subjudul, baris kosong, header
+    const budgeted = rows.filter((r) => r.rab > 0);
+    const detailExcelRowByIndex = budgeted.map((_, i) => DETAIL_HEADER_ROWS + i + 1);
+    const detailRows = budgeted.map((r, i) => [i + 1, r.uraian, r.monthLabel, r.qty || "", "", r.hargaSatuan || "", r.rab, "", "", "", ""]);
 
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
-    ws["!cols"] = [{ wch: 5 }, { wch: 20 }, { wch: 45 }, { wch: 18 }];
-    XLSX.utils.book_append_sheet(wb, ws, "RAB");
-    XLSX.writeFile(wb, `rab-${start}_sd_${end}.xlsx`);
+    // Sheet 1: ANNUAL PLAN TERPADU
+    const planHeaderRow = [
+      "No",
+      "Bulan",
+      "Tanggal/Periode",
+      "Sumber Rencana",
+      "Kegiatan",
+      "Kegiatan/Referensi Kaldik",
+      "Status Sinkronisasi",
+      "Sumber Dana",
+      "Volume",
+      "Satuan",
+      "Harga Satuan",
+      "Jumlah Anggaran",
+      "Penanggung Jawab",
+      "Keterangan",
+      "Kode Anggaran",
+    ];
+    let budgetedSeen = 0;
+    const planRows = rows.map((r, idx) => {
+      let kodeAnggaran = "";
+      if (r.rab > 0) {
+        kodeAnggaran = `RAB!${detailExcelRowByIndex[budgetedSeen]}`;
+        budgetedSeen += 1;
+      }
+      return [
+        idx + 1,
+        r.monthLabel.toUpperCase(),
+        r.tanggal,
+        "Annual Plan",
+        r.uraian,
+        r.cardType || r.uraian,
+        "Program Annual Plan",
+        "",
+        r.qty || "",
+        "",
+        r.hargaSatuan || "",
+        r.rab || "",
+        r.involvedMembers.join(", "),
+        r.boardName,
+        kodeAnggaran,
+      ];
+    });
+
+    // Sheet 3: REKAP BULANAN — kelompokkan per bulan (dan tahun bila
+    // rentangnya melewati lebih dari satu tahun kalender).
+    const monthGroups = [];
+    const monthIndex = new Map();
+    rows.forEach((r) => {
+      const key = `${r.y}-${r.m}`;
+      if (!monthIndex.has(key)) {
+        monthIndex.set(key, monthGroups.length);
+        monthGroups.push({ key, y: r.y, m: r.m, label: r.monthLabel.toUpperCase(), count: 0, terpetakan: 0, rabBulanan: 0 });
+      }
+      const g = monthGroups[monthIndex.get(key)];
+      g.count += 1;
+      g.terpetakan += r.rab;
+      g.rabBulanan += r.rab;
+    });
+    const multiYear = new Set(monthGroups.map((g) => g.y)).size > 1;
+    const rekapHeaderRow = ["Bulan", "Hari Efektif", "Pekan Efektif", "Jumlah Kegiatan", "Anggaran Terpetakan", "Anggaran RAB Bulanan", "Selisih / Belum Terpetakan", "Catatan"];
+    const rekapRows = monthGroups.map((g) => [
+      multiYear ? `${g.label} ${g.y}` : g.label,
+      "",
+      "",
+      g.count,
+      g.terpetakan || "",
+      g.rabBulanan || "",
+      "",
+      "",
+    ]);
+    const totalKegiatan = monthGroups.reduce((s, g) => s + g.count, 0);
+    const totalTerpetakan = monthGroups.reduce((s, g) => s + g.terpetakan, 0);
+    const totalRabBulanan = monthGroups.reduce((s, g) => s + g.rabBulanan, 0);
+    rekapRows.push(["TOTAL", "", "", totalKegiatan, totalTerpetakan || "", totalRabBulanan || "", "", ""]);
+
+    const planWs = sheetWithTitle(15, "ANNUAL PLAN TERPADU", periodeLabel, planHeaderRow, planRows.length ? planRows : [["", "", "", "", "(tidak ada kegiatan pada rentang ini)", "", "", "", "", "", "", "", "", "", ""]]);
+    planWs["!cols"] = [{ wch: 4 }, { wch: 10 }, { wch: 16 }, { wch: 12 }, { wch: 32 }, { wch: 28 }, { wch: 20 }, { wch: 12 }, { wch: 8 }, { wch: 8 }, { wch: 14 }, { wch: 16 }, { wch: 22 }, { wch: 16 }, { wch: 12 } ];
+    XLSX.utils.book_append_sheet(wb, planWs, "ANNUAL PLAN TERPADU");
+
+    const detailWs = sheetWithTitle(
+      11,
+      "RENCANA ANGGARAN BIAYA",
+      "Diolah dari kartu-kartu Rencana Tahunan Ruang Portal yang memiliki nilai RAB",
+      detailHeaderRow,
+      detailRows.length ? detailRows : [["", "(tidak ada kegiatan berbiaya pada rentang ini)", "", "", "", "", "", "", "", "", ""]]
+    );
+    detailWs["!cols"] = [{ wch: 8 }, { wch: 32 }, { wch: 14 }, { wch: 8 }, { wch: 10 }, { wch: 14 }, { wch: 14 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, detailWs, "RENCANA ANGGARAN DETAIL");
+
+    const rekapWs = sheetWithTitle(8, "REKAP ANNUAL PLAN DAN ANGGARAN PER BULAN", periodeLabel, rekapHeaderRow, rekapRows);
+    rekapWs["!cols"] = [{ wch: 14 }, { wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 24 }];
+    XLSX.utils.book_append_sheet(wb, rekapWs, "REKAP BULANAN");
+
+    const kaldikWs = sheetWithTitle(
+      4,
+      "URAIAN KALENDER PENDIDIKAN",
+      "Belum didukung di Ruang Portal — Kaldik tidak dicatat terpisah dari kartu Annual Plan",
+      ["No", "Tanggal/Periode", "Uraian Kegiatan", "Keterkaitan Annual Plan"],
+      [["", "", "(isi manual bila sekolah memiliki Kalender Pendidikan tersendiri)", ""]]
+    );
+    kaldikWs["!cols"] = [{ wch: 5 }, { wch: 18 }, { wch: 40 }, { wch: 32 }];
+    XLSX.utils.book_append_sheet(wb, kaldikWs, "URAIAN KALDIK");
+
+    const efektifWs = sheetWithTitle(
+      6,
+      "REKAP HARI EFEKTIF BELAJAR",
+      "Belum didukung di Ruang Portal — jumlah hari/pekan efektif tidak dilacak dari kartu",
+      ["Bulan", "Hari Efektif Belajar", "MPLS", "Rapor", "Jumlah", "Pekan Efektif"],
+      monthGroups.map((g) => [multiYear ? `${g.label} ${g.y}` : g.label, "", "", "", "", ""])
+    );
+    efektifWs["!cols"] = [{ wch: 16 }, { wch: 18 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 }];
+    XLSX.utils.book_append_sheet(wb, efektifWs, "HARI EFEKTIF");
+
+    const catatanWs = XLSX.utils.aoa_to_sheet([
+      ["CATATAN PENYUSUNAN"],
+      [],
+      [`1. Laporan Annual Plan Terpadu ini dibuat otomatis dari kartu-kartu pada Rencana Tahunan (kalender) Ruang Portal untuk ${periodeLabel}.`],
+      ["2. Kolom Jumlah Anggaran diambil dari nilai RAB yang diisi pada kartu; jika kartu tidak memiliki RAB, kolom dibiarkan kosong."],
+      ["3. Kolom Volume diambil dari Qty kartu; Harga Satuan dihitung sebagai RAB ÷ Qty apabila keduanya tersedia."],
+      ["4. Kode Anggaran merujuk ke nomor baris terkait pada sheet RENCANA ANGGARAN DETAIL (format RAB!<baris>)."],
+      ["5. Sheet URAIAN KALDIK dan HARI EFEKTIF belum didukung datanya di Ruang Portal sehingga dikosongkan — dapat diisi manual bila diperlukan."],
+      ["6. Sheet REKAP BULANAN merekap jumlah kegiatan dan total anggaran per bulan dari data yang sama pada sheet ANNUAL PLAN TERPADU."],
+    ]);
+    catatanWs["!cols"] = [{ wch: 100 }];
+    XLSX.utils.book_append_sheet(wb, catatanWs, "CATATAN");
+
+    XLSX.writeFile(wb, `annual-plan-terpadu-${start}_sd_${end}.xlsx`);
   };
 
   const dateStrForYM = (y, m0, d) => `${y}-${String(m0 + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
@@ -4499,7 +4649,7 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
           </div>
 
           <div style={styles.rabExportPanel}>
-            <div style={styles.involvedLabel}>Ekspor / preview RAB berdasarkan rentang tanggal</div>
+            <div style={styles.involvedLabel}>Ekspor / preview Annual Plan Terpadu berdasarkan rentang tanggal</div>
             <div style={styles.rabRangeRow}>
               <input type="date" style={styles.startDateInput} value={rangeStart} onChange={(e) => setRangeStart(e.target.value)} title="Dari tanggal" />
               <span style={styles.durationHint}>sampai</span>
@@ -4522,8 +4672,8 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
                 style={{ ...styles.exportRabBtn, ...(!rangeStart || !rangeEnd ? styles.rabBtnDisabled : {}) }}
                 onClick={exportRabRange}
                 disabled={!rangeStart || !rangeEnd}
-                title="Ekspor RAB ke spreadsheet"
-                aria-label="Ekspor RAB ke spreadsheet"
+                title="Ekspor Annual Plan Terpadu ke spreadsheet"
+                aria-label="Ekspor Annual Plan Terpadu ke spreadsheet"
               >
                 <Download size={15} />
                 Download Spreadsheet
