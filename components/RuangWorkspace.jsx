@@ -1,6 +1,9 @@
 "use client";
 import { useState, useEffect, useRef } from "react";
 import * as XLSX from "xlsx";
+import { Document, Packer, Paragraph, TextRun, Table, TableRow, TableCell, WidthType, AlignmentType, HeadingLevel, VerticalAlign, ShadingType } from "docx";
+import jsPDF from "jspdf";
+import autoTable from "jspdf-autotable";
 import {
   Plus,
   X,
@@ -4116,11 +4119,12 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
   };
 
   // Ekspor Annual Plan Terpadu: kumpulkan semua kartu kalender dalam rentang
-  // tanggal yang dipilih dan susun sebagai workbook 6-sheet (format mengikuti
-  // contoh Annual Plan Terpadu sekolah: ANNUAL PLAN TERPADU, RENCANA ANGGARAN
-  // DETAIL, REKAP BULANAN, URAIAN KALDIK, HARI EFEKTIF, CATATAN). Dipakai
-  // bersama oleh tombol Download (unduh spreadsheet) dan tombol Preview
-  // (lihat dulu sebelum diunduh, lewat annualSummaryList/monthSummaryList).
+  // tanggal yang dipilih dan susun sebagai laporan (format mengikuti contoh
+  // Annual Plan Terpadu sekolah: ANNUAL PLAN TERPADU, RENCANA ANGGARAN
+  // DETAIL, REKAP BULANAN, CATATAN). Tersedia dalam tiga format unduhan:
+  // Spreadsheet (.xlsx, lengkap/kerja), Word (.docx) dan PDF (siap
+  // dipresentasikan). Dipakai bersama oleh tombol-tombol Download dan
+  // tombol Preview (lihat dulu sebelum diunduh, lewat annualSummaryList/monthSummaryList).
   const formatRupiahSpaced = (n) => `Rp ${Number(n || 0).toLocaleString("id-ID")}`;
 
   // Kumpulkan & urutkan semua kartu kalender dalam rentang [start, end],
@@ -4186,19 +4190,59 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
     return ws;
   };
 
+  const downloadBlob = (blob, filename) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  // Satu sumber data dipakai oleh ketiga format ekspor (Spreadsheet, Word,
+  // PDF) supaya isinya selalu konsisten satu sama lain.
+  const buildAnnualPlanReportData = (start, end) => {
+    const rows = computeAnnualPlanRows(start, end);
+    const periodeLabel = `Periode ${rows.length ? rows[0].tanggal : start} s.d. ${rows.length ? rows[rows.length - 1].tanggal : end}`;
+    const budgeted = rows.filter((r) => r.rab > 0);
+
+    const monthGroups = [];
+    const monthIndex = new Map();
+    rows.forEach((r) => {
+      const key = `${r.y}-${r.m}`;
+      if (!monthIndex.has(key)) {
+        monthIndex.set(key, monthGroups.length);
+        monthGroups.push({ key, y: r.y, m: r.m, label: r.monthLabel.toUpperCase(), count: 0, terpetakan: 0, rabBulanan: 0 });
+      }
+      const g = monthGroups[monthIndex.get(key)];
+      g.count += 1;
+      g.terpetakan += r.rab;
+      g.rabBulanan += r.rab;
+    });
+    const multiYear = new Set(monthGroups.map((g) => g.y)).size > 1;
+
+    const totalKegiatan = monthGroups.reduce((s, g) => s + g.count, 0);
+    const totalTerpetakan = monthGroups.reduce((s, g) => s + g.terpetakan, 0);
+    const totalRabBulanan = monthGroups.reduce((s, g) => s + g.rabBulanan, 0);
+    const totalRab = budgeted.reduce((s, r) => s + r.rab, 0);
+
+    return { start, end, periodeLabel, rows, budgeted, monthGroups, multiYear, totals: { totalKegiatan, totalTerpetakan, totalRabBulanan, totalRab } };
+  };
+
   const exportRabRange = () => {
     const range = normalizedRange();
     if (!range) return;
     const { start, end } = range;
-    const rows = computeAnnualPlanRows(start, end);
-    const periodeLabel = `Periode ${rows.length ? rows[0].tanggal : start} s.d. ${rows.length ? rows[rows.length - 1].tanggal : end}`;
+    const data = buildAnnualPlanReportData(start, end);
+    const { rows, budgeted, monthGroups, multiYear, periodeLabel, totals } = data;
     const wb = XLSX.utils.book_new();
 
     // Sheet 2 dulu (RENCANA ANGGARAN DETAIL) agar nomor barisnya bisa
     // dirujuk balik oleh kolom "Kode Anggaran" di sheet 1.
     const detailHeaderRow = ["No RAB", "Program/Kegiatan", "Waktu", "Volume", "Satuan", "Harga Satuan", "Jumlah", "Yayasan", "Pemerintah", "Lain-lain", "Catatan"];
     const DETAIL_HEADER_ROWS = 4; // judul, subjudul, baris kosong, header
-    const budgeted = rows.filter((r) => r.rab > 0);
     const detailExcelRowByIndex = budgeted.map((_, i) => DETAIL_HEADER_ROWS + i + 1);
     const detailRows = budgeted.map((r, i) => [i + 1, r.uraian, r.monthLabel, r.qty || "", "", r.hargaSatuan || "", r.rab, "", "", "", ""]);
 
@@ -4248,20 +4292,6 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
 
     // Sheet 3: REKAP BULANAN — kelompokkan per bulan (dan tahun bila
     // rentangnya melewati lebih dari satu tahun kalender).
-    const monthGroups = [];
-    const monthIndex = new Map();
-    rows.forEach((r) => {
-      const key = `${r.y}-${r.m}`;
-      if (!monthIndex.has(key)) {
-        monthIndex.set(key, monthGroups.length);
-        monthGroups.push({ key, y: r.y, m: r.m, label: r.monthLabel.toUpperCase(), count: 0, terpetakan: 0, rabBulanan: 0 });
-      }
-      const g = monthGroups[monthIndex.get(key)];
-      g.count += 1;
-      g.terpetakan += r.rab;
-      g.rabBulanan += r.rab;
-    });
-    const multiYear = new Set(monthGroups.map((g) => g.y)).size > 1;
     const rekapHeaderRow = ["Bulan", "Hari Efektif", "Pekan Efektif", "Jumlah Kegiatan", "Anggaran Terpetakan", "Anggaran RAB Bulanan", "Selisih / Belum Terpetakan", "Catatan"];
     const rekapRows = monthGroups.map((g) => [
       multiYear ? `${g.label} ${g.y}` : g.label,
@@ -4273,10 +4303,7 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
       "",
       "",
     ]);
-    const totalKegiatan = monthGroups.reduce((s, g) => s + g.count, 0);
-    const totalTerpetakan = monthGroups.reduce((s, g) => s + g.terpetakan, 0);
-    const totalRabBulanan = monthGroups.reduce((s, g) => s + g.rabBulanan, 0);
-    rekapRows.push(["TOTAL", "", "", totalKegiatan, totalTerpetakan || "", totalRabBulanan || "", "", ""]);
+    rekapRows.push(["TOTAL", "", "", totals.totalKegiatan, totals.totalTerpetakan || "", totals.totalRabBulanan || "", "", ""]);
 
     const planWs = sheetWithTitle(15, "ANNUAL PLAN TERPADU", periodeLabel, planHeaderRow, planRows.length ? planRows : [["", "", "", "", "(tidak ada kegiatan pada rentang ini)", "", "", "", "", "", "", "", "", "", ""]]);
     planWs["!cols"] = [{ wch: 4 }, { wch: 10 }, { wch: 16 }, { wch: 12 }, { wch: 32 }, { wch: 28 }, { wch: 20 }, { wch: 12 }, { wch: 8 }, { wch: 8 }, { wch: 14 }, { wch: 16 }, { wch: 22 }, { wch: 16 }, { wch: 12 } ];
@@ -4296,26 +4323,6 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
     rekapWs["!cols"] = [{ wch: 14 }, { wch: 12 }, { wch: 12 }, { wch: 14 }, { wch: 18 }, { wch: 18 }, { wch: 18 }, { wch: 24 }];
     XLSX.utils.book_append_sheet(wb, rekapWs, "REKAP BULANAN");
 
-    const kaldikWs = sheetWithTitle(
-      4,
-      "URAIAN KALENDER PENDIDIKAN",
-      "Belum didukung di Ruang Portal — Kaldik tidak dicatat terpisah dari kartu Annual Plan",
-      ["No", "Tanggal/Periode", "Uraian Kegiatan", "Keterkaitan Annual Plan"],
-      [["", "", "(isi manual bila sekolah memiliki Kalender Pendidikan tersendiri)", ""]]
-    );
-    kaldikWs["!cols"] = [{ wch: 5 }, { wch: 18 }, { wch: 40 }, { wch: 32 }];
-    XLSX.utils.book_append_sheet(wb, kaldikWs, "URAIAN KALDIK");
-
-    const efektifWs = sheetWithTitle(
-      6,
-      "REKAP HARI EFEKTIF BELAJAR",
-      "Belum didukung di Ruang Portal — jumlah hari/pekan efektif tidak dilacak dari kartu",
-      ["Bulan", "Hari Efektif Belajar", "MPLS", "Rapor", "Jumlah", "Pekan Efektif"],
-      monthGroups.map((g) => [multiYear ? `${g.label} ${g.y}` : g.label, "", "", "", "", ""])
-    );
-    efektifWs["!cols"] = [{ wch: 16 }, { wch: 18 }, { wch: 8 }, { wch: 8 }, { wch: 10 }, { wch: 12 }];
-    XLSX.utils.book_append_sheet(wb, efektifWs, "HARI EFEKTIF");
-
     const catatanWs = XLSX.utils.aoa_to_sheet([
       ["CATATAN PENYUSUNAN"],
       [],
@@ -4323,13 +4330,179 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
       ["2. Kolom Jumlah Anggaran diambil dari nilai RAB yang diisi pada kartu; jika kartu tidak memiliki RAB, kolom dibiarkan kosong."],
       ["3. Kolom Volume diambil dari Qty kartu; Harga Satuan dihitung sebagai RAB ÷ Qty apabila keduanya tersedia."],
       ["4. Kode Anggaran merujuk ke nomor baris terkait pada sheet RENCANA ANGGARAN DETAIL (format RAB!<baris>)."],
-      ["5. Sheet URAIAN KALDIK dan HARI EFEKTIF belum didukung datanya di Ruang Portal sehingga dikosongkan — dapat diisi manual bila diperlukan."],
-      ["6. Sheet REKAP BULANAN merekap jumlah kegiatan dan total anggaran per bulan dari data yang sama pada sheet ANNUAL PLAN TERPADU."],
+      ["5. Sheet REKAP BULANAN merekap jumlah kegiatan dan total anggaran per bulan dari data yang sama pada sheet ANNUAL PLAN TERPADU."],
     ]);
     catatanWs["!cols"] = [{ wch: 100 }];
     XLSX.utils.book_append_sheet(wb, catatanWs, "CATATAN");
 
     XLSX.writeFile(wb, `annual-plan-terpadu-${start}_sd_${end}.xlsx`);
+  };
+
+  // Ekspor Word (.docx) — ringkas & rapi, siap dipresentasikan: tanpa
+  // kolom-kolom administratif (Sumber Rencana/Status Sinkronisasi/Kode
+  // Anggaran dll.) yang hanya relevan untuk kerja internal di spreadsheet.
+  const exportAnnualPlanWord = async () => {
+    const range = normalizedRange();
+    if (!range) return;
+    const { start, end } = range;
+    const data = buildAnnualPlanReportData(start, end);
+    const { rows, monthGroups, multiYear, periodeLabel, totals } = data;
+
+    const HEADER_FILL = "3B82F6";
+    const cellText = (text, opts = {}) =>
+      new Paragraph({ alignment: opts.align || AlignmentType.LEFT, children: [new TextRun({ text: String(text ?? ""), bold: !!opts.bold, color: opts.color, size: opts.size || 18 })] });
+    const headCell = (text, width) =>
+      new TableCell({
+        width: { size: width, type: WidthType.PERCENTAGE },
+        shading: { type: ShadingType.CLEAR, fill: HEADER_FILL },
+        verticalAlign: VerticalAlign.CENTER,
+        children: [cellText(text, { bold: true, color: "FFFFFF", size: 18 })],
+      });
+    const bodyCell = (text, width, align) => new TableCell({ width: { size: width, type: WidthType.PERCENTAGE }, verticalAlign: VerticalAlign.CENTER, children: [cellText(text, { align })] });
+
+    const kegiatanTable = new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: [
+        new TableRow({
+          tableHeader: true,
+          children: [headCell("No", 5), headCell("Tanggal", 14), headCell("Kegiatan", 34), headCell("Penanggung Jawab", 20), headCell("Volume", 9), headCell("Jumlah Anggaran", 18)],
+        }),
+        ...(rows.length
+          ? rows.map(
+              (r, idx) =>
+                new TableRow({
+                  children: [
+                    bodyCell(idx + 1, 5, AlignmentType.CENTER),
+                    bodyCell(r.tanggal, 14),
+                    bodyCell(r.uraian, 34),
+                    bodyCell(r.involvedMembers.join(", ") || "-", 20),
+                    bodyCell(r.qty ? `${r.qty}${r.cardType ? ` ${r.cardType}` : ""}` : "-", 9, AlignmentType.CENTER),
+                    bodyCell(r.rab ? formatRupiahSpaced(r.rab) : "-", 18, AlignmentType.RIGHT),
+                  ],
+                })
+            )
+          : [new TableRow({ children: [new TableCell({ columnSpan: 6, children: [cellText("Tidak ada kegiatan pada rentang ini.", { align: AlignmentType.CENTER })] })] })]),
+      ],
+    });
+
+    const rekapTable = new Table({
+      width: { size: 100, type: WidthType.PERCENTAGE },
+      rows: [
+        new TableRow({ tableHeader: true, children: [headCell("Bulan", 28), headCell("Jumlah Kegiatan", 24), headCell("Total Anggaran", 48)] }),
+        ...monthGroups.map(
+          (g) =>
+            new TableRow({
+              children: [
+                bodyCell(multiYear ? `${g.label} ${g.y}` : g.label, 28),
+                bodyCell(g.count, 24, AlignmentType.CENTER),
+                bodyCell(formatRupiahSpaced(g.terpetakan), 48, AlignmentType.RIGHT),
+              ],
+            })
+        ),
+        new TableRow({
+          children: [
+            new TableCell({ width: { size: 28, type: WidthType.PERCENTAGE }, children: [cellText("TOTAL", { bold: true })] }),
+            new TableCell({ width: { size: 24, type: WidthType.PERCENTAGE }, children: [cellText(totals.totalKegiatan, { bold: true, align: AlignmentType.CENTER })] }),
+            new TableCell({ width: { size: 48, type: WidthType.PERCENTAGE }, children: [cellText(formatRupiahSpaced(totals.totalTerpetakan), { bold: true, align: AlignmentType.RIGHT })] }),
+          ],
+        }),
+      ],
+    });
+
+    const doc = new Document({
+      sections: [
+        {
+          properties: {},
+          children: [
+            new Paragraph({ heading: HeadingLevel.TITLE, alignment: AlignmentType.CENTER, children: [new TextRun({ text: "ANNUAL PLAN TERPADU", bold: true })] }),
+            new Paragraph({ alignment: AlignmentType.CENTER, children: [new TextRun({ text: periodeLabel, color: "555555" })] }),
+            new Paragraph({ text: "" }),
+            new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("Ringkasan Bulanan")] }),
+            rekapTable,
+            new Paragraph({ text: "" }),
+            new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("Rincian Kegiatan")] }),
+            kegiatanTable,
+            new Paragraph({ text: "" }),
+            new Paragraph({ heading: HeadingLevel.HEADING_2, children: [new TextRun("Catatan")] }),
+            new Paragraph({ children: [new TextRun("Laporan ini dibuat otomatis dari kartu-kartu pada Rencana Tahunan Ruang Portal. Jumlah Anggaran diambil dari nilai RAB kartu; kartu tanpa RAB ditampilkan tanpa nominal.")] }),
+          ],
+        },
+      ],
+    });
+
+    const blob = await Packer.toBlob(doc);
+    downloadBlob(blob, `annual-plan-terpadu-${start}_sd_${end}.docx`);
+  };
+
+  // Ekspor PDF — tata letak landscape, siap dipresentasikan langsung tanpa
+  // perlu dibuka di Excel/Word dulu.
+  const exportAnnualPlanPdf = () => {
+    const range = normalizedRange();
+    if (!range) return;
+    const { start, end } = range;
+    const data = buildAnnualPlanReportData(start, end);
+    const { rows, monthGroups, multiYear, periodeLabel, totals } = data;
+
+    const doc = new jsPDF({ orientation: "landscape", unit: "pt", format: "a4" });
+    const pageWidth = doc.internal.pageSize.getWidth();
+
+    doc.setFont("helvetica", "bold");
+    doc.setFontSize(18);
+    doc.text("ANNUAL PLAN TERPADU", pageWidth / 2, 42, { align: "center" });
+    doc.setFont("helvetica", "normal");
+    doc.setFontSize(11);
+    doc.setTextColor(90, 90, 90);
+    doc.text(periodeLabel, pageWidth / 2, 60, { align: "center" });
+    doc.setTextColor(20, 20, 20);
+
+    doc.setFontSize(13);
+    doc.setFont("helvetica", "bold");
+    doc.text("Ringkasan Bulanan", 36, 84);
+
+    autoTable(doc, {
+      startY: 92,
+      margin: { left: 36, right: 36 },
+      head: [["Bulan", "Jumlah Kegiatan", "Total Anggaran"]],
+      body: [
+        ...monthGroups.map((g) => [multiYear ? `${g.label} ${g.y}` : g.label, String(g.count), formatRupiahSpaced(g.terpetakan)]),
+        ["TOTAL", String(totals.totalKegiatan), formatRupiahSpaced(totals.totalTerpetakan)],
+      ],
+      headStyles: { fillColor: [59, 130, 246], textColor: 255, fontStyle: "bold" },
+      styles: { fontSize: 9, cellPadding: 5 },
+      columnStyles: { 1: { halign: "center" }, 2: { halign: "right" } },
+    });
+
+    const afterRekapY = doc.lastAutoTable.finalY + 24;
+    doc.setFontSize(13);
+    doc.setFont("helvetica", "bold");
+    doc.text("Rincian Kegiatan", 36, afterRekapY);
+
+    autoTable(doc, {
+      startY: afterRekapY + 8,
+      margin: { left: 36, right: 36 },
+      head: [["No", "Tanggal", "Kegiatan", "Penanggung Jawab", "Volume", "Jumlah Anggaran"]],
+      body: rows.length
+        ? rows.map((r, idx) => [
+            String(idx + 1),
+            r.tanggal,
+            r.uraian,
+            r.involvedMembers.join(", ") || "-",
+            r.qty ? `${r.qty}${r.cardType ? ` ${r.cardType}` : ""}` : "-",
+            r.rab ? formatRupiahSpaced(r.rab) : "-",
+          ])
+        : [["", "", "Tidak ada kegiatan pada rentang ini.", "", "", ""]],
+      headStyles: { fillColor: [59, 130, 246], textColor: 255, fontStyle: "bold" },
+      styles: { fontSize: 9, cellPadding: 5 },
+      columnStyles: { 0: { halign: "center", cellWidth: 28 }, 4: { halign: "center" }, 5: { halign: "right" } },
+      didDrawPage: (d) => {
+        doc.setFontSize(8);
+        doc.setTextColor(140, 140, 140);
+        doc.text(`Ruang Portal — Annual Plan Terpadu — ${periodeLabel}`, 36, doc.internal.pageSize.getHeight() - 16);
+        doc.setTextColor(20, 20, 20);
+      },
+    });
+
+    doc.save(`annual-plan-terpadu-${start}_sd_${end}.pdf`);
   };
 
   const dateStrForYM = (y, m0, d) => `${y}-${String(m0 + 1).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
@@ -4676,7 +4849,27 @@ function CalendarView({ wsData, currentUsername, members, isAdmin, cardTypes, on
                 aria-label="Ekspor Annual Plan Terpadu ke spreadsheet"
               >
                 <Download size={15} />
-                Download Spreadsheet
+                Spreadsheet
+              </button>
+              <button
+                style={{ ...styles.exportWordBtn, ...(!rangeStart || !rangeEnd ? styles.rabBtnDisabled : {}) }}
+                onClick={exportAnnualPlanWord}
+                disabled={!rangeStart || !rangeEnd}
+                title="Ekspor Annual Plan Terpadu ke Word (siap dipresentasikan)"
+                aria-label="Ekspor Annual Plan Terpadu ke Word"
+              >
+                <FileText size={15} />
+                Word
+              </button>
+              <button
+                style={{ ...styles.exportPdfBtn, ...(!rangeStart || !rangeEnd ? styles.rabBtnDisabled : {}) }}
+                onClick={exportAnnualPlanPdf}
+                disabled={!rangeStart || !rangeEnd}
+                title="Ekspor Annual Plan Terpadu ke PDF (siap dipresentasikan)"
+                aria-label="Ekspor Annual Plan Terpadu ke PDF"
+              >
+                <FileText size={15} />
+                PDF
               </button>
             </div>
           </div>
@@ -5295,6 +5488,8 @@ const styles = {
   durationHint: { fontSize: 10, color: "var(--text-faint)", alignSelf: "center", fontStyle: "italic" },
   submitCardBtn: { border: "none", borderRadius: 6, background: "#3B82F6", color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", padding: "0 10px" },
   exportRabBtn: { border: "none", borderRadius: 6, background: "#3B82F6", color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "9px 16px", fontSize: 13, fontWeight: 600, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "nowrap" },
+  exportWordBtn: { border: "none", borderRadius: 6, background: "#2563EB", color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "9px 16px", fontSize: 13, fontWeight: 600, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "nowrap" },
+  exportPdfBtn: { border: "none", borderRadius: 6, background: "#EF4444", color: "#fff", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "9px 16px", fontSize: 13, fontWeight: 600, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "nowrap" },
   previewRabBtn: { border: "1px solid #3B82F6", borderRadius: 6, background: "transparent", color: "#3B82F6", cursor: "pointer", display: "flex", alignItems: "center", justifyContent: "center", gap: 8, padding: "9px 16px", fontSize: 13, fontWeight: 600, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "nowrap" },
   previewRabBtnActive: { background: "#3B82F6", color: "#fff" },
   rabBtnDisabled: { opacity: 0.45, cursor: "not-allowed" },
